@@ -216,6 +216,7 @@ for (const m of P2_MOVES) P2_MASK[m] = 1;
 
 const twistMove = new Uint16Array(N_TWIST * 18);
 const flipMove = new Uint16Array(N_FLIP * 18);
+const sliceMove = new Uint16Array(N_SLICE * 18);
 const frToBrMove = new Uint16Array(N_FRTOBR * 18);
 const urToUlMove = new Uint16Array(N_URTOUL * 18);
 const ubToDfMove = new Uint16Array(N_URTOUL * 18);
@@ -233,6 +234,27 @@ const pruneSpUdep = new Int8Array(N_SP * N_UDEP);
 const urPos = new Int8Array(N_URTOUL * 3);
 const ubPos = new Int8Array(N_URTOUL * 3);
 const dlPos = new Int8Array(N_DLDB * 2);
+
+// Precomputed valid next moves per previous face (0..5, and 6 = none)
+const NEXT_P1_MOVES: Int32Array[] = [];
+const NEXT_P2_MOVES: Int32Array[] = [];
+for (let pf = 0; pf <= 6; pf++) {
+  const m1: number[] = [];
+  for (let f = 0; f < 6; f++) {
+    if (pf < 6 && (f === pf || (pf >= 3 && f === pf - 3))) continue;
+    m1.push(f * 3, f * 3 + 1, f * 3 + 2);
+  }
+  NEXT_P1_MOVES.push(new Int32Array(m1));
+  const m2: number[] = [];
+  for (let mi = 0; mi < 10; mi++) {
+    const f = P2_FACE[mi];
+    if (pf < 6 && (f === pf || (pf >= 3 && f === pf - 3))) continue;
+    m2.push(mi);
+  }
+  NEXT_P2_MOVES.push(new Int32Array(m2));
+}
+const MOVE_FACE = new Int32Array(18);
+for (let m = 0; m < 18; m++) MOVE_FACE[m] = (m / 3) | 0;
 
 // Initialize tables
 (function init() {
@@ -312,7 +334,6 @@ const dlPos = new Int8Array(N_DLDB * 2);
     }
   }
 
-  const sliceMove = new Uint16Array(N_SLICE * 18);
   for (let sl = 0; sl < N_SLICE; sl++) {
     const base = sl * 24 * 18;
     for (let m = 0; m < 18; m++) sliceMove[sl * 18 + m] = (frToBrMove[base + m] / 24) | 0;
@@ -403,6 +424,7 @@ function solveCube(origCube: Cubie): number[] {
   let curAxis = 0;
   let curIsInv = false;
   let curTail: number[] = [];
+  let vFrToBr = 0, vUr = 0, vUb = 0, vDl = 0, vCp = 0;
 
   function recordSolution(d1: number, d2: number) {
     const tailLen = curTail.length;
@@ -431,68 +453,78 @@ function solveCube(origCube: Cubie): number[] {
     if (h > maxD2 - depth) return false;
     if (h === 0) { recordSolution(d1, depth); return true; }
     const cpOff = cp * 10, udOff = udep * 10, spOff = sp * 10;
-    for (let mi = 0; mi < 10; mi++) {
-      const f = P2_FACE[mi];
-      if (skipFace(prevFace, f)) continue;
+    const nexts = NEXT_P2_MOVES[prevFace];
+    for (let i = 0; i < nexts.length; i++) {
+      const mi = nexts[i];
       p2Moves[depth] = mi;
-      if (dfs2(cpMove10[cpOff + mi], udepMove[udOff + mi], spMove[spOff + mi], depth + 1, maxD2, f, d1)) return true;
+      if (dfs2(cpMove10[cpOff + mi], udepMove[udOff + mi], spMove[spOff + mi], depth + 1, maxD2, P2_FACE[mi], d1)) return true;
       if (nodesLeft <= 0) return false;
     }
     return false;
   }
 
-  function dfs1(
-    twist: number, flip: number, frToBr: number,
-    ur: number, ub: number, dl: number, cp: number,
-    depth: number, maxD1: number, prevFace: number, tailLen: number
-  ) {
+  const SOLVED_SLICE = (getKPerm([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], 8, 4) / 24) | 0;
+
+  function dfs1(twist: number, flip: number, sl: number, depth: number, maxD1: number, prevFace: number, tailLen: number) {
     if (nodesLeft <= 0 || maxD1 + tailLen >= bestLen) return;
     nodesLeft--;
-    const sl = (frToBr / 24) | 0;
-    const h1 = pruneST[sl * N_TWIST + twist];
-    const h2 = pruneSF[sl * N_FLIP + flip];
-    const h = h1 > h2 ? h1 : h2;
     const rem = maxD1 - depth;
-    if (h > rem) return;
-    if (h === 0 && rem > 0) return;
+    if (pruneST[sl * N_TWIST + twist] > rem) return;
+    if (pruneSF[sl * N_FLIP + flip] > rem) return;
     if (rem === 0) {
       if (depth > 0 && P2_MASK[p1Moves[depth - 1]]) return;
-      const sp = frToBr - sl * 24;
+      // Lazily replay Phase 1 moves on cp & frToBr first for instant pruning
+      let cp = vCp, fr = vFrToBr;
+      for (let i = 0; i < depth; i++) {
+        const m = p1Moves[i];
+        cp = cpMove[cp * 18 + m];
+        fr = frToBrMove[fr * 18 + m];
+      }
+      const sp = fr - ((fr / 24) | 0) * 24;
       const hCp = pruneSpCp[sp * N_CP + cp];
       if (depth + hCp + tailLen >= bestLen) return;
+      // Replay remaining edge coords only if cp bound passed
+      let ur = vUr, ub = vUb, dl = vDl;
+      for (let i = 0; i < depth; i++) {
+        const m = p1Moves[i];
+        ur = urToUlMove[ur * 18 + m];
+        ub = ubToDfMove[ub * 18 + m];
+        dl = dlDbMove[dl * 18 + m];
+      }
       const udep = getUdepFromG1(ur, ub, dl);
       const hUd = pruneSpUdep[sp * N_UDEP + udep];
       const minD2 = hCp > hUd ? hCp : hUd;
       const maxAllowD2 = bestLen - 1 - depth - tailLen;
       if (minD2 > maxAllowD2) return;
+      const lastFace = depth > 0 ? MOVE_FACE[p1Moves[depth - 1]] : 6;
       for (let d2 = minD2; d2 <= maxAllowD2 && depth + d2 + tailLen < bestLen && nodesLeft > 0; d2++) {
-        if (dfs2(cp, udep, sp, 0, d2, depth > 0 ? (p1Moves[depth - 1] / 3) | 0 : -1, depth)) break;
+        if (dfs2(cp, udep, sp, 0, d2, lastFace, depth)) break;
       }
       return;
     }
-    const tOff = twist * 18, flOff = flip * 18, frOff = frToBr * 18;
-    const urOff = ur * 18, ubOff = ub * 18, dlOff = dl * 18, cpOff = cp * 18;
-    for (let f = 0; f < 6; f++) {
-      if (skipFace(prevFace, f)) continue;
-      for (let k = 0; k < 3; k++) {
-        const m = f * 3 + k;
-        p1Moves[depth] = m;
-        dfs1(
-          twistMove[tOff + m], flipMove[flOff + m], frToBrMove[frOff + m],
-          urToUlMove[urOff + m], ubToDfMove[ubOff + m], dlDbMove[dlOff + m], cpMove[cpOff + m],
-          depth + 1, maxD1, f, tailLen
-        );
-        if (nodesLeft <= 0 || maxD1 + tailLen >= bestLen) return;
-      }
+    if (twist === 0 && flip === 0 && sl === SOLVED_SLICE) return;
+    const tOff = twist * 18, flOff = flip * 18, slOff = sl * 18;
+    const nexts = NEXT_P1_MOVES[prevFace];
+    for (let i = 0; i < nexts.length; i++) {
+      const m = nexts[i];
+      p1Moves[depth] = m;
+      dfs1(twistMove[tOff + m], flipMove[flOff + m], sliceMove[slOff + m], depth + 1, maxD1, MOVE_FACE[m], tailLen);
+      if (nodesLeft <= 0 || maxD1 + tailLen >= bestLen) return;
     }
   }
 
   function extractView(cube: Cubie, axis: number, isInv: boolean, tail: number[]) {
+    const frToBr = getKPerm(cube.ep, 8, 4);
+    const twist = getTwist(cube.co);
+    const flip = getFlip(cube.eo);
+    const slice = (frToBr / 24) | 0;
+    const h1 = pruneST[slice * N_TWIST + twist];
+    const h2 = pruneSF[slice * N_FLIP + flip];
     return {
       axis, isInv, tail,
-      twist: getTwist(cube.co),
-      flip: getFlip(cube.eo),
-      frToBr: getKPerm(cube.ep, 8, 4),
+      twist, flip, slice,
+      h0: h1 > h2 ? h1 : h2,
+      frToBr,
       urToUl: getKPerm(cube.ep, 0, 3),
       ubToDf: getKPerm(cube.ep, 3, 3),
       dlDb: getKPerm(cube.ep, 6, 2),
@@ -500,27 +532,29 @@ function solveCube(origCube: Cubie): number[] {
     };
   }
 
-  // Deterministic per-stage budgets (~1.2s per cube => ~12-15s total for 10 cubes, 4x under 60s cap)
-  function runStage(views: ReturnType<typeof extractView>[], maxD1: number, stageBudget: number, perViewCap: number) {
+  // Deterministic per-stage budgets tuned for 16-18 move scrambles (~18-24s total for 10 cubes, >2.5x under 60s cap)
+  function runStage(views: ReturnType<typeof extractView>[], maxD1: number, stageBudget: number, perViewCap: number, targetLen: number) {
     let remStage = stageBudget;
     const tailLen = views[0].tail.length;
-    for (let d1 = 0; d1 <= maxD1 && d1 + tailLen < bestLen && remStage > 0; d1++) {
+    for (let d1 = 0; d1 <= maxD1 && d1 + tailLen < bestLen && bestLen > targetLen && remStage > 0; d1++) {
       for (const v of views) {
-        if (d1 + tailLen >= bestLen || remStage <= 0) break;
-        const allow = bestMoves === null ? Math.max(perViewCap, 3_000_000) : Math.min(perViewCap, remStage);
+        if (d1 < v.h0) continue;
+        if (d1 + tailLen >= bestLen || bestLen <= targetLen || remStage <= 0) break;
+        const allow = bestMoves === null ? Math.max(perViewCap, 5_000_000) : Math.min(perViewCap, remStage);
         nodesLeft = allow;
         curAxis = v.axis; curIsInv = v.isInv; curTail = v.tail;
-        dfs1(v.twist, v.flip, v.frToBr, v.urToUl, v.ubToDf, v.dlDb, v.cp, 0, d1, -1, tailLen);
+        vFrToBr = v.frToBr; vUr = v.urToUl; vUb = v.ubToDf; vDl = v.dlDb; vCp = v.cp;
+        dfs1(v.twist, v.flip, v.slice, 0, d1, 6, tailLen);
         remStage -= (allow - nodesLeft);
       }
     }
   }
 
-  // Stage 1: 6 base views (tail=0), d1 = 0..12 (12M nodes max)
+  // Stage 1: 6 base views (tail=0), deep search d1 = 0..12
   const v0 = baseViews.map((v) => extractView(v.cube, v.axis, v.isInv, []));
-  runStage(v0, 12, 12_000_000, 2_000_000);
+  runStage(v0, 12, 48_000_000, 8_000_000, 15);
 
-  // Stage 2: 1-move G1-Sandwich (48 views: 8 non-G1 pre-moves x 6 base views), d1 = 0..10 (6M nodes max)
+  // Stage 2: 1-move G1-Sandwich (all 48 views: 8 non-G1 pre-moves x 6 base views), d1 = 0..11
   if (bestLen > 16) {
     const v1 = [];
     for (const v of baseViews) {
@@ -528,10 +562,10 @@ function solveCube(origCube: Cubie): number[] {
         v1.push(extractView(mul(MOVES_18[m0], v.cube), v.axis, v.isInv, [m0]));
       }
     }
-    runStage(v1, 10, 6_000_000, 150_000);
+    runStage(v1, 11, 36_000_000, 800_000, 16);
   }
 
-  // Stage 3: 2-move G1-Sandwich (720 views: 8 non-G1 m0 x 15 non-same-face m1 x 6 base views), d1 = 0..8 (6M nodes max)
+  // Stage 3: 2-move G1-Sandwich (all 720 views, only if still > 16 moves), d1 = 0..9
   if (bestLen > 16) {
     const v2 = [];
     for (const v of baseViews) {
@@ -544,7 +578,7 @@ function solveCube(origCube: Cubie): number[] {
         }
       }
     }
-    runStage(v2, 8, 6_000_000, 15_000);
+    runStage(v2, 9, 24_000_000, 50_000, 16);
   }
 
   return bestMoves ?? [];
